@@ -2735,16 +2735,11 @@ class OpenedPostView:
             DeviceFacade.sleep_mode(SleepTime.SHORT)
             liked, like_button = self._is_video_liked()
             if not liked:
-                logger.info("Double click failed, clicking on the little heart ❤️.")
-                if like_button is not None:
-                    like_button.click()
-                    UniversalActions.detect_block(self.device)
-                    # The heart click registers asynchronously: the icon
-                    # overlay / selected flag only settle after the
-                    # animation. Re-verify on a freshly resolved heart
-                    # instead of trusting the stale node.
-                    DeviceFacade.sleep_mode(SleepTime.SHORT)
-                    liked, _ = self._is_video_liked_with_reveal()
+                # PATCHED by vaspoukaz (IG 457): a double tap only ever likes,
+                # the heart toggles. When the reel heart does not show its
+                # state, tapping it after a working double tap unlikes the
+                # reel, so a miss is reported and the heart left alone.
+                logger.info("Double click not confirmed, leaving the heart alone.")
         else:
             logger.error("We are seeing another video.")
             liked, _ = self._is_video_liked()
