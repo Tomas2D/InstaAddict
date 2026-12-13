@@ -804,19 +804,22 @@ def _send_PM(
         )
         message_box.set_text(message, Mode.PASTE if args.dont_type else Mode.TYPE)
         send_button = device.find(
-            resourceId=ResourceID.ROW_THREAD_COMPOSER_BUTTON_SEND,
+            resourceIdMatches=ResourceID.ROW_THREAD_COMPOSER_BUTTON_SEND,
         )
         if send_button.exists():
             send_button.click()
+            logger.info("PM send button clicked.")
             universal_actions.detect_block(device)
             universal_actions.close_keyboard(device)
-            posted_text = device.find(text=f"{message}")
             message_sending_icon = device.find(
                 resourceId=ResourceID.ACTION_ICON, className=ClassName.IMAGE_VIEW
             )
             if message_sending_icon.exists():
                 random_sleep()
-            if posted_text.exists(Timeout.MEDIUM) and not message_sending_icon.exists():
+            # The composer still holding the text means the click did not send
+            # it; a bare text search would match the composer itself.
+            composer_text = message_box.get_text(error=False)
+            if composer_text.strip() != message.strip():
                 logger.info("PM send succeed.", extra={"color": f"{Fore.GREEN}"})
                 session_state.totalPm += 1
                 pm_confirmed = True

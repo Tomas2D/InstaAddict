@@ -160,8 +160,10 @@ class ResourceID:
         self.ROW_SEARCH_EDIT_TEXT = f"{APP_ID}:id/row_search_edit_text"
         self.ROW_SEARCH_USER_USERNAME = f"{APP_ID}:id/row_search_user_username"
         self.ROW_SIMPLE_TEXT_TEXTVIEW = f"{APP_ID}:id/row_simple_text_textview"
+        # IG 451 renamed the send button; the old id stays for older builds.
         self.ROW_THREAD_COMPOSER_BUTTON_SEND = (
-            f"{APP_ID}:id/row_thread_composer_button_send"
+            f"{APP_ID}:id/row_thread_composer_button_send|"
+            f"{APP_ID}:id/row_thread_composer_send_button_container"
         )
         self.ROW_THREAD_COMPOSER_EDITTEXT = f"{APP_ID}:id/row_thread_composer_edittext"
         self.ROW_USER_CONTAINER_BASE = f"{APP_ID}:id/row_user_container_base"
