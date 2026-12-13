@@ -1,9 +1,8 @@
 import logging
 import re
-import time
-import xml.etree.ElementTree as ET
 import string
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from enum import Enum, auto
 from inspect import stack
@@ -29,6 +28,17 @@ def load_config(config):
     args = config.args
 
 
+def _timeout_scale() -> float:
+    """--timeout-scale as a positive finite float; 1.0 when unset or invalid."""
+    try:
+        scale = float(args.timeout_scale) if args is not None else 1.0
+    except (AttributeError, TypeError, ValueError):
+        return 1.0
+    if not isfinite(scale) or scale <= 0:
+        return 1.0
+    return scale
+
+
 def create_device(device_id, app_id):
     try:
         return DeviceFacade(device_id, app_id)
@@ -38,16 +48,13 @@ def create_device(device_id, app_id):
 
 
 def get_device_info(device):
-    logger.debug(
-        f"Phone Name: {device.get_info()['productName']}, SDK Version: {device.get_info()['sdkInt']}"
-    )
-    if int(device.get_info()["sdkInt"]) < 19:
+    info = device.get_info()
+    logger.debug(f"Phone Name: {info['productName']}, SDK Version: {info['sdkInt']}")
+    if int(info["sdkInt"]) < 19:
         logger.warning("Only Android 4.4+ (SDK 19+) devices are supported!")
+    logger.debug(f"Screen dimension: {info['displayWidth']}x{info['displayHeight']}")
     logger.debug(
-        f"Screen dimension: {device.get_info()['displayWidth']}x{device.get_info()['displayHeight']}"
-    )
-    logger.debug(
-        f"Screen resolution: {device.get_info()['displaySizeDpX']}x{device.get_info()['displaySizeDpY']}"
+        f"Screen resolution: {info['displaySizeDpX']}x{info['displaySizeDpY']}"
     )
     logger.debug(f"Device ID: {device.deviceV2.serial}")
 
@@ -113,6 +120,13 @@ class DeviceFacade:
                 )
             else:
                 self.deviceV2 = uiautomator2.connect_adb_wifi(f"{device_id}")
+            # Instagram never reaches the idle state, so uiautomator's idle wait
+            # stalls every find(). Only drop it when the user opted into faster
+            # waits with --timeout-scale != 1; the default stays unchanged.
+            if _timeout_scale() != 1.0:
+                self.deviceV2.jsonrpc.setConfigurator(
+                    {"waitForIdleTimeout": 0, "waitForSelectorTimeout": 0}
+                )
         except ImportError:
             raise ImportError("Please install uiautomator2: pip3 install uiautomator2")
 
@@ -437,8 +451,10 @@ class DeviceFacade:
         # Stale-selector-engine detection (openatx/uiautomator2#689):
         # when the selector RPC misses repeatedly but dump_hierarchy still
         # sees nodes, exists() falls back to matching the dumped hierarchy.
+        # The streak/window is engine health shared by all views, not
+        # per-element state, hence class-level.
         _MISS_STREAK = 0
-        _STALE_UNTIL = 0.0
+        _STALE_UNTIL = 0.0  # time.monotonic() deadline of proven-stale window
         _STALE_MISS_THRESHOLD = 3
         _STALE_WINDOW = 2.0
 
@@ -590,9 +606,17 @@ class DeviceFacade:
                         self.get_ui_timeout(Timeout.LONG),
                         offset=(x_offset, y_offset),
                     )
-                except Exception:
-                    # selector engine lost the node (stale cache) though the
-                    # hierarchy dump still reports its bounds: tap the coords
+                except Exception as selector_error:
+                    # selector engine lost the node (stale cache):
+                    # re-dump and tap the coordinates only if the
+                    # node is still there under them
+                    node = self._matching_dump_node()
+                    bounds = self._node_bounds(node) if node is not None else None
+                    if bounds is None or not (
+                        bounds["left"] <= x_abs <= bounds["right"]
+                        and bounds["top"] <= y_abs <= bounds["bottom"]
+                    ):
+                        raise selector_error
                     logger.debug(
                         "Click via selector failed; tapping coordinates from hierarchy dump."
                     )
@@ -668,8 +692,26 @@ class DeviceFacade:
                     self.viewV2.scroll.toBeginning(max_swipes=1)
                 else:
                     self.viewV2.scroll.toEnd(max_swipes=1)
+            except DeviceFacade.JsonRpcError:
+                raise
             except Exception as e:
-                raise DeviceFacade.JsonRpcError(e)
+                # uiautomator2's scroll requires the widget tree to expose
+                # android:id/list; newer Instagram lists (e.g. the hashtag
+                # likers sheet) don't, and the call fails with
+                # UiObjectNotFoundError before moving at all. Fall back to a
+                # plain full-screen swipe so the flow keeps advancing.
+                logger.debug(
+                    f"Selector scroll failed ({e.__class__.__name__}), "
+                    "falling back to a full-screen swipe."
+                )
+                try:
+                    self.deviceV2.swipe_ext(
+                        "up" if direction == Direction.UP else "down",
+                        scale=0.5,
+                    )
+                    DeviceFacade.sleep_mode(SleepTime.TINY)
+                except Exception as swipe_error:
+                    raise DeviceFacade.JsonRpcError(swipe_error)
 
         def fling(self, direction):
             try:
@@ -680,41 +722,110 @@ class DeviceFacade:
             except Exception as e:
                 raise DeviceFacade.JsonRpcError(e)
 
+        # Selector keys this matcher can evaluate against a dump node.
+        # Anything else (index, instance, ...) makes the matcher return
+        # False: fail closed, never looser than the real selector.
+        _DUMP_MATCHABLE_EXACT = {
+            "resourceId": "resource-id",
+            "text": "text",
+            "description": "content-desc",
+            "className": "class",
+            "packageName": "package",
+        }
+        _DUMP_MATCHABLE_STARTSWITH = {
+            "textStartsWith": "text",
+            "descriptionStartsWith": "content-desc",
+        }
+        _DUMP_MATCHABLE_CONTAINS = {
+            "textContains": "text",
+            "descriptionContains": "content-desc",
+        }
+        # uiautomator's *Matches uses full-string matching (the on-device
+        # UiSelector regex is anchored), not re.search semantics.
+        _DUMP_MATCHABLE_MATCHES = {
+            "resourceIdMatches": "resource-id",
+            "textMatches": "text",
+            "descriptionMatches": "content-desc",
+            "classNameMatches": "class",
+            "packageNameMatches": "package",
+        }
+        # Boolean node attributes; dump nodes carry them as "true"/"false".
+        _DUMP_MATCHABLE_BOOL = {
+            "checkable": "checkable",
+            "checked": "checked",
+            "clickable": "clickable",
+            "longClickable": "long-clickable",
+            "scrollable": "scrollable",
+            "enabled": "enabled",
+            "focusable": "focusable",
+            "focused": "focused",
+            "selected": "selected",
+        }
+
         def _selector_matches_node(self, node) -> bool:
-            """Best-effort match of this view's selector against
-            a hierarchy-dump node. Only the criteria this
-            codebase actually sets are supported."""
+            """Match this view's selector against a hierarchy-dump node.
+
+            Fails closed: any selector key that cannot be evaluated
+            faithfully (index, instance, childOrSibling chains, unknown
+            keys, invalid regex) makes the whole match False, so the
+            fallback is never looser than the real selector engine.
+            """
             selector = getattr(self.viewV2, "selector", None)
-            if selector is None or selector.get("childOrSibling"):
+            if not isinstance(selector, dict):
+                return False
+            if selector.get("childOrSibling") or selector.get("childOrSiblingSelector"):
                 # chained child/sibling lookups cannot be matched
                 # reliably against a flat hierarchy dump
                 return False
-            for field in ("resourceId", "text", "description", "className"):
+            for key in selector:
+                if key in ("mask",):
+                    continue
+                if key not in (
+                    set(self._DUMP_MATCHABLE_EXACT)
+                    | set(self._DUMP_MATCHABLE_STARTSWITH)
+                    | set(self._DUMP_MATCHABLE_CONTAINS)
+                    | set(self._DUMP_MATCHABLE_MATCHES)
+                    | set(self._DUMP_MATCHABLE_BOOL)
+                ):
+                    # e.g. index/instance: the Nth match cannot be
+                    # resolved from a single flat dump
+                    return False
+            for field, node_attr in self._DUMP_MATCHABLE_EXACT.items():
                 want = selector.get(field)
                 if want is None:
                     continue
-                got = {
-                    "resourceId": node.get("resource-id"),
-                    "text": node.get("text"),
-                    "description": node.get("content-desc"),
-                    "className": node.get("class"),
-                }[field]
-                if got != want:
+                if (node.get(node_attr) or "") != want:
                     return False
-            for field, node_attr in (
-                ("resourceIdMatches", "resource-id"),
-                ("textMatches", "text"),
-                ("descriptionMatches", "content-desc"),
-                ("classNameMatches", "class"),
-            ):
+            for field, node_attr in self._DUMP_MATCHABLE_STARTSWITH.items():
+                want = selector.get(field)
+                if want is None:
+                    continue
+                if not (node.get(node_attr) or "").startswith(want):
+                    return False
+            for field, node_attr in self._DUMP_MATCHABLE_CONTAINS.items():
+                want = selector.get(field)
+                if want is None:
+                    continue
+                if want not in (node.get(node_attr) or ""):
+                    return False
+            for field, node_attr in self._DUMP_MATCHABLE_MATCHES.items():
                 pattern = selector.get(field)
                 if pattern is None:
                     continue
                 got = node.get(node_attr) or ""
                 try:
-                    if not re.search(pattern, got):
+                    if not re.fullmatch(pattern, got):
                         return False
                 except re.error:
+                    return False
+            for field, node_attr in self._DUMP_MATCHABLE_BOOL.items():
+                want = selector.get(field)
+                if want is None:
+                    continue
+                got = node.get(node_attr)
+                if isinstance(want, str):
+                    want = want.lower() == "true"
+                if (got or "").lower() != ("true" if want else "false"):
                     return False
             return True
 
@@ -724,21 +835,24 @@ class DeviceFacade:
             except Exception:
                 return None
 
-        def _exists_via_hierarchy(self):
-            """True if a node matching this selector is visible in a
-            hierarchy dump. dump_hierarchy keeps working while the
+        def _matching_dump_node(self):
+            """First node matching this selector in a fresh hierarchy
+            dump, or None. dump_hierarchy keeps working while the
             selector RPC returns false negatives (#689)."""
             xml_dump = self._dump_hierarchy_safe()
             if xml_dump is None:
-                return False
+                return None
             try:
                 root = ET.fromstring(xml_dump)
             except ET.ParseError:
-                return False
+                return None
             for node in root.iter("node"):
                 if self._selector_matches_node(node):
-                    return True
-            return False
+                    return node
+            return None
+
+        def _exists_via_hierarchy(self):
+            return self._matching_dump_node() is not None
 
         def exists(self, ui_timeout=None, ignore_bug: bool = False):
             try:
@@ -765,21 +879,26 @@ class DeviceFacade:
                     DeviceFacade.View._MISS_STREAK = 0
                     return True
                 DeviceFacade.View._MISS_STREAK += 1
-                stale_window_active = time.time() < DeviceFacade.View._STALE_UNTIL
+                stale_window_active = time.monotonic() < DeviceFacade.View._STALE_UNTIL
                 if (
                     DeviceFacade.View._MISS_STREAK
                     >= DeviceFacade.View._STALE_MISS_THRESHOLD
                     or stale_window_active
-                ) and self._exists_via_hierarchy():
-                    DeviceFacade.View._STALE_UNTIL = (
-                        time.time() + DeviceFacade.View._STALE_WINDOW
-                    )
-                    logger.debug(
-                        "Selector engine reported not-found but the hierarchy dump"
-                        " contains a matching node; treating the view as present"
-                        " (stale uiautomator selector cache)."
-                    )
-                    return True
+                ):
+                    if self._exists_via_hierarchy():
+                        DeviceFacade.View._STALE_UNTIL = (
+                            time.monotonic() + DeviceFacade.View._STALE_WINDOW
+                        )
+                        logger.debug(
+                            "Selector engine reported not-found but the hierarchy dump"
+                            " contains a matching node; treating the view as present"
+                            " (stale uiautomator selector cache)."
+                        )
+                        return True
+                    # a dump that finds nothing is strong evidence the
+                    # element is genuinely absent: reset the streak so
+                    # polling loops don't pay for a dump on every miss
+                    DeviceFacade.View._MISS_STREAK = 0
                 return exists
             except Exception as e:
                 raise DeviceFacade.JsonRpcError(e)
@@ -839,7 +958,7 @@ class DeviceFacade:
         def get_bounds(self) -> dict:
             try:
                 return self.viewV2.info["bounds"]
-            except Exception:
+            except Exception as e:
                 bounds = self._bounds_via_hierarchy()
                 if bounds is not None:
                     logger.debug(
@@ -847,8 +966,8 @@ class DeviceFacade:
                     )
                     return bounds
                 raise DeviceFacade.JsonRpcError(
-                    "UiObjectNotFound and no hierarchy fallback bounds"
-                )
+                    f"UiObjectNotFound and no hierarchy fallback bounds: {e}"
+                ) from e
 
         def get_height(self) -> int:
             bounds = self.get_bounds()
@@ -872,19 +991,21 @@ class DeviceFacade:
                 raise DeviceFacade.JsonRpcError(e)
 
         @staticmethod
-        def get_ui_timeout(ui_timeout: Timeout) -> int:
+        def get_ui_timeout(ui_timeout: Timeout) -> float:
             ui_timeout = Timeout.ZERO if ui_timeout is None else ui_timeout
             if ui_timeout == Timeout.ZERO:
-                ui_timeout = 0
+                return 0
             elif ui_timeout == Timeout.TINY:
-                ui_timeout = 1
+                base = uniform(0.1, 0.5)
             elif ui_timeout == Timeout.SHORT:
-                ui_timeout = 3
+                base = uniform(1.0, 2.0)
             elif ui_timeout == Timeout.MEDIUM:
-                ui_timeout = 5
+                base = uniform(3.0, 5.0)
             elif ui_timeout == Timeout.LONG:
-                ui_timeout = 8
-            return ui_timeout
+                base = uniform(6.0, 8.0)
+            else:
+                base = uniform(3.0, 5.0)
+            return max(0.1, base / _timeout_scale())
 
         def get_text(self, error=True, index=None):
             try:
@@ -907,13 +1028,7 @@ class DeviceFacade:
             try:
                 if self.viewV2.exists():
                     info = self.viewV2.info
-                    logger.debug(f"DEBUG like button info {info}")
-                    # IG 451 no longer sets `selected` on a liked heart; only the
-                    # content description flips "Like" -> "Liked". Reading just
-                    # `selected` reports every like as failed and re-taps the
-                    # heart of an already liked post, which unlikes it.
-                    desc = (info.get("contentDescription") or "").strip().casefold()
-                    return bool(info["selected"]) or desc in ("liked", "unlike")
+                    return info["selected"]
                 logger.debug(
                     "Object has disappeared! Probably too short video which has been liked!"
                 )
