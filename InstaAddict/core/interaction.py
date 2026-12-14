@@ -42,6 +42,21 @@ from InstaAddict.core.views import (
 
 logger = logging.getLogger(__name__)
 
+# PATCHED by vaspoukaz: how many skipped videos per profile get replaced by
+# another post, so a profile full of reels doesn't cost a dozen opens.
+SKIPPED_VIDEO_REPLACEMENTS = 2
+
+
+def _back_to_profile(device, post_grid_view):
+    logger.info("Back to profile.")
+    for _ in range(3):
+        if post_grid_view._is_still_on_profile():
+            break
+        logger.debug("We are in the wrong place...")
+        device.back()
+    else:
+        logger.warning("Can't go back to the profile!")
+
 
 def load_config(config):
     global args
@@ -259,20 +274,29 @@ def interact_with_user(
             photos_indices = photos_indices[1:]
             # sometimes we liked not the last picture, have to introduce the already liked thing..
 
+        spare_indices = []
         if likes_value > len(photos_indices):
             logger.info(
                 f"Only {len(photos_indices)} {'photo' if len(photos_indices)<=1 else 'photos'} available."
             )
         else:
             shuffle(photos_indices)
+            spare_indices = photos_indices[likes_value:]
             photos_indices = photos_indices[:likes_value]
             photos_indices = sorted(photos_indices)
         post_grid_view = PostsGridView(device)
-        for i in range(len(photos_indices)):
+        # PATCHED by vaspoukaz (IG 457): reels are never liked. IG 457 does not
+        # show the reel heart state reliably, so a like could not be verified
+        # and a heart tap risked an unlike. A skipped video is replaced by
+        # another visible post, at most SKIPPED_VIDEO_REPLACEMENTS times.
+        replacements_left = SKIPPED_VIDEO_REPLACEMENTS
+        i = 0
+        while i < len(photos_indices):
             photo_index = photos_indices[i]
+            i += 1
             row = photo_index // 3
             column = photo_index - row * 3
-            logger.info(f"Open post #{i + 1} ({row + 1} row, {column + 1} column).")
+            logger.info(f"Open post #{i} ({row + 1} row, {column + 1} column).")
             opened_post_view, media_type, obj_count = post_grid_view.navigateToPost(
                 row, column
             )
@@ -283,6 +307,13 @@ def interact_with_user(
                 continue
             if media_type in (None, MediaType.UNKNOWN):
                 media_type = opened_post_view.detect_opened_media_type()
+            if media_type in (MediaType.REEL, MediaType.IGTV, MediaType.VIDEO):
+                logger.info("Video post, reels are disabled. Skip.")
+                if spare_indices and replacements_left > 0:
+                    replacements_left -= 1
+                    photos_indices.append(spare_indices.pop())
+                _back_to_profile(device, post_grid_view)
+                continue
             if media_type in (MediaType.REEL, MediaType.IGTV, MediaType.VIDEO):
                 already_liked, _ = opened_post_view._is_video_liked()
             else:
@@ -352,14 +383,7 @@ def interact_with_user(
                 logger.info(
                     f"Could not {reason} media. Posts count: {profile_data.posts_count}."
                 )
-            logger.info("Back to profile.")
-            for _ in range(3):
-                if post_grid_view._is_still_on_profile():
-                    break
-                logger.debug("We are in the wrong place...")
-                device.back()
-            else:
-                logger.warning("Can't go back to the profile!")
+            _back_to_profile(device, post_grid_view)
 
     if pm_percentage != 0 and can_send_PM(session_state, pm_percentage):
         sent_pm = _send_PM(device, session_state, my_username, swipe_amount)
